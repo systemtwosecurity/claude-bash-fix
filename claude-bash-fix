@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# claude-bash-fix - Fix Claude Code's bash command mangling on macOS Homebrew
+#
+# Problem: Claude Code mangles $(cmd) to \$ ( cmd ) and injects spurious < /dev/null
+# Solution: Intercept shell calls via CLAUDE_CODE_SHELL and fix before execution
+#
+# Install: export CLAUDE_CODE_SHELL=/path/to/claude-bash-fix
+
+set -euo pipefail
+
+# Find real bash (prefer Homebrew)
+for p in /opt/homebrew/bin/bash /usr/local/bin/bash /bin/bash; do
+    [[ -x "$p" ]] && REAL_BASH="$p" && break
+done
+
+debug() { [[ -n "${DEBUG_CLAUDE_BASH:-}" ]] && echo "[DEBUG] $*" >&2 || true; }
+
+# Fix mangled command patterns
+fix_cmd() {
+    local s="$1"
+    # Fix \$ ( cmd ) -> $(cmd) - use perl for reliable matching
+    s=$(printf '%s' "$s" | perl -pe 's/\\\$\s*\(\s*([^)]+?)\s*\)/\$($1)/g' 2>/dev/null) || s="$s"
+    # Remove spurious < /dev/null before pipes
+    s=$(printf '%s' "$s" | sed -E 's/ < \/dev\/null ?(\|)/ \1/g')
+    # Cleanup any remaining \$( -> $(
+    s=$(printf '%s' "$s" | sed 's/\\\$(/\$(/g')
+    printf '%s' "$s"
+}
+
+# Parse args: Claude uses "bash -c -l 'command'" pattern
+opts=() cmd=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -c) opts+=(-c); shift
+            while [[ $# -gt 0 && "$1" == -* && "$1" != -c ]]; do opts+=("$1"); shift; done
+            [[ $# -gt 0 ]] && cmd="$1" && shift; break ;;
+        -*) opts+=("$1"); shift ;;
+        *)  cmd="$1"; shift; break ;;
+    esac
+done
+
+debug "opts=${opts[*]:-} cmd=$cmd"
+
+# No -c flag = passthrough
+[[ ! " ${opts[*]:-} " =~ " -c " ]] && exec "$REAL_BASH" "${opts[@]}" "$cmd" "$@"
+
+# Fix content inside eval '...' (Claude's wrapper pattern)
+if [[ "$cmd" =~ eval\ \'([^\']*)\' ]]; then
+    pre="${cmd%%eval \'*}"
+    rest="${cmd#*eval \'}"
+    inner="${rest%%\'*}"
+    post="${rest#*\'}"
+    cmd="${pre}eval '$(fix_cmd "$inner")'${post}"
+else
+    cmd=$(fix_cmd "$cmd")
+fi
+
+debug "fixed=$cmd"
+exec "$REAL_BASH" "${opts[@]}" "$cmd" "$@"
